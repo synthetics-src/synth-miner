@@ -1,0 +1,18 @@
+{
+  "f4jumble": {
+    "files": 8,
+    "sha256": "c81d51b79ece68868c39f29c4d577eb0e2985f6d5ddcd3eb08e8776910b68759"
+  },
+  "zcash_address": {
+    "files": 21,
+    "sha256": "3e6c78bd6b5e944fd340082d7dae507fac5cdc91762e2efaa01b9b3b773ba9a6"
+  },
+  "zcash_encoding": {
+    "files": 7,
+    "sha256": "3117921d42041b0125aefa797907678000a2d935f09263862fc737f4cddc771d"
+  },
+  "zcash_protocol": {
+    "files": 17,
+    "sha256": "0c33519f2f67815b127c3b83e8f350c5d953eb98820349b69c1782efcf825329"
+  }
+}
