@@ -185,10 +185,13 @@ def service(action, payload):
         conn.close()
 
 
-def run_command(args, data=None, timeout=90):
-    proc=subprocess.run(args, input=data, stdin=subprocess.DEVNULL if data is None else None,
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, env=ENV, close_fds=True)
-    need(proc.returncode==0 and len(proc.stdout)<=LIMIT, 'A local Kallima command held. Keep its original files and run join again.')
+def run_command(args, data=None, timeout=90, failure='A local Kallima command held. Keep its original files and run join again.'):
+    try:
+        proc=subprocess.run(args, input=data, stdin=subprocess.DEVNULL if data is None else None,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, env=ENV, close_fds=True)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Stop(failure) from None
+    need(proc.returncode==0 and len(proc.stdout)<=LIMIT, failure)
     return proc.stdout
 
 
@@ -241,7 +244,8 @@ class Participant:
 
     def wallet_call(self, command, data=None, extra=()):
         cmd=['/usr/bin/python3','-IB',str(self.runtime/'participant.py'),'--home',str(self.wallet),command,*extra]
-        return decode(run_command(cmd, canonical(data) if data is not None else None, 180))
+        return decode(run_command(cmd, canonical(data) if data is not None else None, 180,
+                                  'The wallet '+command+' command did not complete. Keep the original wallet and run join again.'))
 
     def status(self):
         try: return self.wallet_call('status')
@@ -372,16 +376,37 @@ class Participant:
         need(connected.get('scope')==setup['scope'] and connected.get('bootstrap') is not None and
              digest_hex(fingerprint) and sha(canonical(invitation))==fingerprint)
         self.miner_ready()
+        first_peer_setup = not (self.journal/'connected.json').exists()
         self.record('connected.json',connected);self.record('invitation.json',invitation)
-        if not (self.journal/'completed.json').exists():
-            need(self.wallet_call('set-bootstrap',connected)['bootstrap_configured'] is True)
-            activation=(str(self.journal/'invitation.json')+'\n'+fingerprint+'\n').encode('ascii')
-            run_command([str(self.launcher),'activate','--stdin'],activation)
+        complete = (self.journal/'completed.json').exists()
+        if not complete:
+            need(self.wallet_call('set-bootstrap',connected).get('bootstrap_configured') is True,
+                 'The node peer configuration was not confirmed. Keep the existing setup and run join again.')
+        restart = ('Your node peer is configured. In the terminal running start-node, stop only the node with Ctrl+C '
+                   'and start it again:\n'
+                   'python3 -IB "$HOME/kallima/synth-wallet/run/participant.py" --home "$HOME/kallima-wallet" start-node\n'
+                   'Keep the wallet running. If you already restarted the node for this invite, leave it running. '
+                   'Run join again in your original join terminal as the node syncs.')
+        if first_peer_setup:
+            raise Stop(restart)
+        status = self.status()
+        if type(status.get('height')) is not int or status['height'] <= 2:
+            raise Stop(restart + '\nWaiting for the node to sync past the two opening blocks.')
+        if not status.get('wallet_available'):
+            self.guide('start-wallet')
+        need(status.get('synchronized') is True,
+             'The node is syncing. Keep the node and wallet running. When wallet status shows synchronized: true, run join again.')
         current=self.wallet_call('address')['receiver']
-        need(current==self.original('receiver.json')==destination(self.launcher),
+        need(current==self.original('receiver.json'),
+             'The wallet address differs from the registered destination. Keep the miner stopped.')
+        if not complete:
+            activation=(str(self.journal/'invitation.json')+'\n'+fingerprint+'\n').encode('ascii')
+            run_command([str(self.launcher),'activate','--stdin'],activation,
+                        failure='Miner invitation activation did not complete. Keep the original invitation and run join again.')
+        need(current==destination(self.launcher),
              'The wallet and miner destinations differ. Keep the miner stopped.')
         self.record('completed.json',{'fingerprint':fingerprint})
-        print('Destination matched. Restart the node with start-node in its original terminal so your wallet can sync.')
+        print('Destination matched. Keep the node and wallet running.')
         print('Start mining with "$HOME/.local/bin/kallima-miner" start. Use status in a second terminal to check work.')
         print('Keep your wallet-backup, its independently saved digest, and your keys safe. See the Kallima wallet backup guide.')
 
