@@ -1,5 +1,7 @@
 # Kallima miner
 
+To mine with a personal invitation, follow the [Kallima quickstart](https://synthetics.money/docs/mining/kallima). The guide walks you through preparing the wallet and miner, entering your ten words, starting work and checking your payout.
+
 This Linux x86-64 client runs on Ubuntu 24.04. Mining requires a current invitation. Use a machine you have permission to mine on. Follow the [installation and mining instructions](participant/README.md).
 
 For support, report the state in your own words, such as “connecting,” “hashing” or “stopped.” Keep console output, job identifiers, receiving addresses, invitations and local files private. Send registration material only through the approved private handoff.
