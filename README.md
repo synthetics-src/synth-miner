@@ -1,5 +1,8 @@
 # Kallima miner
 
+For Mainnet, use the [Mainnet mining quickstart](https://synthetics.money/docs/mining/mainnet) and the wallet and miner releases tagged `mainnet-v1.0.0`. The Mainnet invitation helper is in `mainnet-join/join.py`.
+
+
 To mine with a personal invitation, follow the [Kallima quickstart](https://synthetics.money/docs/mining/kallima). The guide walks you through preparing the wallet and miner, entering your ten words, starting work and checking your payout.
 
 This Linux x86-64 client runs on Ubuntu 24.04. Mining requires a current invitation. Use a machine you have permission to mine on. Follow the [installation and mining instructions](participant/README.md).
