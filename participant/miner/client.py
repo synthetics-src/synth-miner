@@ -16,6 +16,7 @@ from timed_ranges import valid_job_counters
 D=Path.home()/'.local/share'/P['miner_state']
 GEN=P['genesis']
 PROFILE=P['profile']
+DELEGATED=P.get('join_protocol')==P['name']+'-standing-join/1'
 class UserMessage(Exception):pass
 def hidden_input(prompt):
     import warnings
@@ -72,6 +73,18 @@ def enroll(address):
     if not path.exists():save(path,canon(row))
     need(load(path)==row,'This worker is already bound to a different address. Stop and contact the operator.')
     return row
+
+def enrollment():
+    join=Path(__file__).resolve().parent.parent/'join'
+    if str(join) not in sys.path:sys.path.insert(0,str(join))
+    import enrollment_recovery
+    if Path(enrollment_recovery.__file__)!=join/'enrollment_recovery.py':
+        raise ValueError('Different installed enrollment reader.')
+    return enrollment_recovery
+
+def approved_access(q):
+    return DELEGATED and enrollment().approved_access(Path.home()/'.local/share'/(P['name']+'-join'),q,int(time.time()))
+
 def legacy_invitation(q,request):
     need(isinstance(q,dict) and q.get('schema')==P['miner_schema']+'-worker-invitation/2',
          'A current registered invitation is required.')
@@ -84,7 +97,7 @@ def legacy_invitation(q,request):
          and isinstance(q['server'],str) and str(ipaddress.ip_address(q['server']))==q['server']
          and type(q['certificate']) is str and 0<len(q['certificate'])<=16384
          and type(q['not_before']) is type(q['expires']) is int
-         and 0<=q['not_before']<=time.time()<q['expires'], 'Invalid or expired invitation.')
+         and 0<=q['not_before']<q['expires'] and q['not_before']<=time.time() and (time.time()<q['expires'] or approved_access(q)), 'Invalid or expired invitation.')
     record=load(D/'registration-binding.json')
     need(q['registration_id']==sha(canon(record)) and
          all(record[k]==q[k] for k in ('worker','genesis','release','profile','not_before','expires')) and
@@ -143,8 +156,11 @@ def attest(packet_path, output_path, fingerprint):
          record['client_key_id']==req['credential'] and record['public']==req['public'] and
          record['route']=='ironwood' and record['receiver']==req['receiver'] and
          record['receiver_sha256']==sha(req['receiver'].encode('ascii')) and
-         type(context['expires']) is int and record['not_before']<=time.time()<context['expires'] and (is_standing or context['expires']<=record['expires']),
+         type(context['expires']) is int and record['not_before']<=time.time()<context['expires'] and (DELEGATED or is_standing or context['expires']<=record['expires']),
          'Registration expired or different from the work request.')
+    deadline=context['expires']
+    if DELEGATED:
+        deadline=enrollment().authorize_challenge(packet,int(time.time()))
     binding=D/'registration-binding.json'
     if os.path.lexists(binding):
         need(read_file(binding,8192)==canon(record),'A different membership is already bound.')
@@ -159,6 +175,7 @@ def attest(packet_path, output_path, fingerprint):
         need(type(existing) is dict and set(existing)=={'context','work_signature'} and existing['context']==context,
              'Choose a fresh proof file.')
     need((D/'worker').is_file() and enroll(req['receiver'])==req,'Original work key required.')
+    need(time.time()<deadline,'Challenge expired. Resume with the original session.')
     signed=subprocess.run(['/usr/bin/ssh-keygen','-Y','sign','-f',str(D/'worker'),
                            '-n','synth-pool-work'],input=canon(context),stdout=-1,stderr=-3,check=True,timeout=5)
     proof=dict(context=context,work_signature=signed.stdout.decode('ascii'))
@@ -326,9 +343,10 @@ async def registered_work(req, q, cache_fd, managed):
     """Authenticate the pool and prove possession of this request's work key."""
     validate(q,req)
     standing=q['schema']==P['miner_schema']+'-worker-invitation/3'
-    if standing:
-        from standing_tls import connect as verified_connection
-        pin=q['tls_identity_sha256']
+    ongoing=standing or approved_access(q)
+    if ongoing:
+        from standing_tls import connect as verified_connection, public_key_digest
+        key_pin=(q['tls_identity_sha256'] if standing else public_key_digest(base64.b64decode(q['certificate'],validate=True)))
     else:
         deadline=time.monotonic()+max(0,q['expires']-time.time())
         def pilot_remaining():
@@ -338,12 +356,14 @@ async def registered_work(req, q, cache_fd, managed):
         context.load_verify_locations(cadata=base64.b64decode(q['certificate'],validate=True))
         context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
         pin = sha(base64.b64decode(q['certificate'],validate=True))
-    while (standing or pilot_remaining()>0) and time.time()>=q['not_before']:
+    while (ongoing or pilot_remaining()>0) and time.time()>=q['not_before']:
         status('Connecting to pool')
         writer = None
         try:
-            if standing:
-                reader,writer=await verified_connection(q['server'],q['port'],pin)
+            if ongoing:
+                reader,writer=await verified_connection(q['server'],q['port'],key_pin)
+                pin=(sha(writer.get_extra_info('ssl_object').getpeercert(binary_form=True))
+                     if P['network']=='KallimaV2' else key_pin)
             else:
                 reader, writer = await asyncio.wait_for(asyncio.open_connection(
                     q['server'], q['port'], ssl=context, server_hostname=q['server'], limit=16384), 12)
@@ -366,7 +386,7 @@ async def registered_work(req, q, cache_fd, managed):
             if answer is None:
                 raise ConnectionError('incomplete authentication')
             need(answer==dict(kind='accepted',registration_id=q['registration_id']),'Work access refused.')
-            if standing:
+            if ongoing:
                 await work(stream,req,q,cache_fd,managed)
             else:
                 await asyncio.wait_for(work(stream,req,q,cache_fd,managed), pilot_remaining())
@@ -383,9 +403,9 @@ async def registered_work(req, q, cache_fd, managed):
                 writer.close()
                 try: await asyncio.wait_for(writer.wait_closed(),2)
                 except (ConnectionError,OSError,asyncio.TimeoutError): pass
-        if standing or pilot_remaining()>0:
+        if ongoing or pilot_remaining()>0:
             status('Disconnected. Retrying in five seconds.')
-            await asyncio.sleep(5 if standing else min(5,pilot_remaining()))
+            await asyncio.sleep(5 if ongoing else min(5,pilot_remaining()))
     raise UserMessage('Invitation expired.')
 
 def main(args):

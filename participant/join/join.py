@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -IB
-"""Join the Mainnet pool from the released Linux wallet and miner on one computer."""
+"""Join the selected pool from the released Linux wallet and miner on one computer."""
 import argparse
 from contextlib import contextmanager
 import errno
@@ -8,6 +8,7 @@ import getpass
 import hashlib
 import http.client
 import json
+import base64
 import os
 from pathlib import Path
 import platform
@@ -33,9 +34,14 @@ GENESIS=P['genesis']
 PROFILE=P['profile']
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import enrollment_recovery
+DELEGATED = P.get('join_protocol') == P['name']+'-standing-join/1'
+if DELEGATED:
+    import join_trust
 
 PHASES = {'setup': {'wallet_setup'}, 'registering': set(), 'challenge': {'packet'},
           'approving': set(), 'ready': {'invitation', 'connected_setup', 'fingerprint','attestation'}, 'held': set()}
+if DELEGATED:
+    PHASES['challenge']={'packet','standing','original_packet'}
 ENV = {'PATH':'/usr/bin:/bin', 'HOME':str(Path.home()), 'LC_ALL':'C', 'TZ':'UTC'}
 LIMIT = 96 * 1024
 
@@ -122,12 +128,12 @@ def local_preflight(home):
 
 
 def descriptor():
-    control=os.environ.get('SYNTH_BOOTSTRAP_DESCRIPTOR')
+    control=os.environ.get('SYNTH_VERIFIED_BOOTSTRAP')
     if control is None:
         need(bool(P['legacy_setup']), 'Supply the authorized network bootstrap descriptor.')
         envelope={'legacy_setup_sha256':P['legacy_setup']}
     else:
-        with open(control,'rb') as f:envelope=decode(f.read(LIMIT+1))
+        envelope=decode(control.encode('ascii'))
     if P['legacy_setup'] and envelope=={'legacy_setup_sha256':P['legacy_setup']}:
         return {'join_attestor_sha256':JOIN_ATTESTOR,'legacy_setup_sha256':P['legacy_setup']}
     need(set(envelope)=={'descriptor','attestation'})
@@ -144,6 +150,8 @@ def descriptor():
          and v['schema']=='synth-'+P['name']+'-participant-release/1' and v['join_attestor_sha256']==JOIN_ATTESTOR
          and all(digest_hex(v[k]) and v[k]!='0'*64 for k in hashes)
          and (v['network'],v['genesis'],v['profile'],v['join_origin'])==(P['network'],GENESIS,PROFILE,'https://'+ORIGIN))
+    if P.get('enrollment_release'):
+        need(v['release']==P['enrollment_release'],'The signed bootstrap selects a different enrollment origin.')
     return v
 
 def hidden_words():
@@ -178,6 +186,8 @@ def service(action, payload):
     try:
         conn.request('POST','/v1/'+action,canonical(payload),headers={'Content-Type':'application/json','Accept':'application/json'})
         response=conn.getresponse()
+        if DELEGATED and response.status==426:
+            raise Stop('Install the updated join helper, then resume with the original wallet and session.')
         if response.status==403:
             raise Unavailable('This invitation or network connection is unavailable. Keep your original session.')
         if response.status==409:
@@ -353,31 +363,56 @@ class Participant:
              request['public']==' '.join(public),'Restore the original work identity and wallet.')
         self.record('runtime-'+self.runtime.parent.name+'.json',{'sha256':file_hash(self.launcher)})
 
-    def challenge(self,packet):
+    def challenge(self,packet,standing=None,original_packet=None):
         self.miner_ready()
         registration=self.original('registration.json')
-        self.record('packet.json',packet)
         context=packet['context'];record=packet['registration']
         desc=descriptor();setup=self.original('setup.json')
         need(context['membership']==sha(canonical(record)) and record['release']==setup['scope']['release']
              and record['network']==P['network'] and record['receipt_public']==registration['receipt_public']
              and record['receiver']==self.original('receiver.json') and record['request_sha256']==sha(canonical(registration['request'])))
-        if 'legacy_setup_sha256' in desc:need(record['schema']=='synth-pool-registration/1')
-        else:need(record['tls_identity_sha256']==desc['work_tls_identity_sha256'] and record['schema']=='synth-pool-registration/2')
-        work=self.miner/'join-work-proof.json'
-        if not work.exists():
-            run_command(['/usr/bin/python3','-IB',str(self.launcher),'attest',str(self.journal/'packet.json'),work.name,'--stdin'],(sha(canonical(packet))+'\n').encode('ascii'))
+        need(record['schema']==P['registration_schema'])
+        if record['schema']=='synth-pool-registration/2':
+            need(record['tls_identity_sha256']==desc['work_tls_identity_sha256'])
+        packet_file='packet.json';work_name='join-work-proof.json';answer_name='answer.json'
+        if DELEGATED:
+            packet_id=enrollment_recovery.bound_challenge(self.journal,packet,original_packet,standing,int(time.time()))
+            self.record('packet.json',original_packet)
+            packet_file='packet-'+packet_id+'.json'
+            self.record('standing-'+packet_id+'.json',standing)
+            work_name='join-work-proof-'+packet_id+'.json'
+            answer_name='answer-'+packet_id+'.json'
+        self.record(packet_file,packet)
+        work=self.miner/work_name
+        if not work.exists() or (DELEGATED and not (self.miner/'registration-binding.json').exists()):
+            run_command(['/usr/bin/python3','-IB',str(self.launcher),'attest',str(self.journal/packet_file),work.name,'--stdin'],(sha(canonical(packet))+'\n').encode('ascii'))
         proof=decode(private_read(work));need(proof['context']==context)
-        if not (self.journal/'answer.json').exists():
+        if not (self.journal/answer_name).exists():
             answer=self.wallet_call('challenge',{'packet':packet,'request':registration['request'],'work_proof':proof,
                                                 'receipt_key':str(self.journal/'receipt-key')})
             need(answer['context']==context)
-            self.record('answer.json',{'membership':context['membership'],'answer':answer})
-        reply=self.original('answer.json');need(reply['membership']==context['membership'] and reply['answer']['context']==context)
+            self.record(answer_name,{'membership':context['membership'],'answer':answer})
+        reply=self.original(answer_name);need(reply['membership']==context['membership'] and reply['answer']['context']==context)
+        if DELEGATED:
+            need(time.time()<min(context['expires'],standing['delegation']['scope']['expires']),
+                 'Challenge expired. Run join again with the same session.')
         return reply
 
     def finish(self,row):
-        accepted=self.original('answer.json')
+        if DELEGATED and not (self.journal/'answer.json').exists():
+            member=sha(canonical(self.original('packet.json')['registration']))
+            for path in sorted(self.journal.glob('answer-*.json')):
+                identity=path.name[7:-5]
+                need(digest_hex(identity))
+                packet=self.original('packet-'+identity+'.json')
+                answer=self.original(path.name)
+                if (sha(canonical(packet))==identity and packet['context']['membership']==answer['membership']==member
+                        and answer['answer']['context']==packet['context']):
+                    accepted=answer
+                    break
+            else:raise Stop('Restore the enrollment answer for this membership.')
+        else:
+            accepted=self.original('answer.json')
         registration=self.original('registration.json')
         setup=self.original('setup.json')
         connected=row['connected_setup'];invitation=row['invitation'];fingerprint=row['fingerprint']
@@ -385,27 +420,57 @@ class Participant:
              invitation.get('request')==sha(canonical(registration['request'])),
              'The approval refers to a different enrollment. Preserve the original session.')
         session=private_read(self.journal/'session') # original approval attestation, independent of later source rebind
-        attestation=row['attestation'];need(set(attestation)=={'public','signature'})
-        public=attestation['public'];signature=attestation['signature']
-        need(isinstance(public,str) and re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]+',public) and
-             sha(public.encode('ascii'))==descriptor()['join_attestor_sha256'], 'The approval signing identity is incorrect.')
-        need(isinstance(signature,str) and len(signature)<4096)
-        approved={'schema':P['name']+'-join-ready/1','session_hash':sha(b'session\x00'+session),
-                  'invitation':invitation,'connected_setup':connected,'fingerprint':fingerprint}
-        with tempfile.TemporaryDirectory(dir=self.journal) as stage:
-            signers=Path(stage)/'signers';proof=Path(stage)/'proof'
-            signers.write_text(P['name']+'-join '+public+'\n',encoding='ascii')
-            proof.write_text(signature,encoding='ascii')
-            run_command(['/usr/bin/ssh-keygen','-Y','verify','-f',str(signers),'-I',P['name']+'-join',
-                         '-n','synth-'+P['name']+'-join-ready','-s',str(proof)],canonical(approved))
+        attestation=row['attestation']
+        retained_record=None
+        if DELEGATED and 'delegation' in attestation:
+            ready=dict(invitation=invitation,fingerprint=fingerprint,connected_setup=connected)
+            session_hash=sha(b'session\x00'+session)
+            retained_record={'sha256':sha(canonical([session_hash,ready,attestation]))}
+            cached=self.journal/'verified-delegated-join.json'
+            retained=cached.exists() and self.original(cached.name)==retained_record
+            try:
+                join_trust.verify_ready(ready,session_hash,attestation,descriptor()['join_attestor_sha256'],
+                                        setup['scope']['release'],int(time.time()),retained=retained)
+            except (ValueError,TypeError,KeyError,subprocess.SubprocessError):
+                raise Stop('The delegated enrollment approval could not be verified. Keep your original session.') from None
+        else:
+            attestation=row['attestation'];need(set(attestation)=={'public','signature'})
+            public=attestation['public'];signature=attestation['signature']
+            need(isinstance(public,str) and re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]+',public) and
+                 sha(public.encode('ascii'))==descriptor()['join_attestor_sha256'], 'The approval signing identity is incorrect.')
+            need(isinstance(signature,str) and len(signature)<4096)
+            approved={'schema':P['name']+'-join-ready/1','session_hash':sha(b'session\x00'+session),
+                      'invitation':invitation,'connected_setup':connected,'fingerprint':fingerprint}
+            with tempfile.TemporaryDirectory(dir=self.journal) as stage:
+                signers=Path(stage)/'signers';proof=Path(stage)/'proof'
+                signers.write_text(P['name']+'-join '+public+'\n',encoding='ascii')
+                proof.write_text(signature,encoding='ascii')
+                run_command(['/usr/bin/ssh-keygen','-Y','verify','-f',str(signers),'-I',P['name']+'-join',
+                             '-n','synth-'+P['name']+'-join-ready','-s',str(proof)],canonical(approved))
         need(connected.get('scope')==setup['scope'] and connected.get('bootstrap') is not None and
              digest_hex(fingerprint) and sha(canonical(invitation))==fingerprint)
+        selected=descriptor()
+        if 'work_tls_identity_sha256' in selected:
+            if P['registration_schema']=='synth-pool-registration/1':
+                der=base64.b64decode(invitation['certificate'],validate=True)
+                need(0<len(der)<=8192)
+                pem=run_command(['/usr/bin/openssl','x509','-inform','DER','-pubkey','-noout'],der)
+                key_der=run_command(['/usr/bin/openssl','pkey','-pubin','-outform','DER'],pem)
+                observed=sha(key_der)
+            else:
+                observed=invitation['tls_identity_sha256']
+            need(observed==selected['work_tls_identity_sha256'],'The work endpoint differs from the signed bootstrap.')
         # Bind an upgrade to the original wallet and work request before using the new verified launcher.
         need(decode(private_read(self.miner/'request.json'))==registration['request'])
         self.record('runtime-'+self.runtime.parent.name+'.json',{'sha256':file_hash(self.launcher)})
         self.miner_ready()
+        if retained_record is not None:self.record('verified-delegated-join.json',retained_record)
         first_peer_setup = not (self.journal/'connected.json').exists()
         self.record('connected.json',connected);self.record('invitation.json',invitation)
+        if DELEGATED:
+            active=self.miner/'invitation.json'
+            need(not os.path.lexists(active) or decode(private_read(active))==invitation)
+            self.record('standing-ready.json',{k:row[k] for k in ('invitation','connected_setup','fingerprint','attestation')})
         complete = (self.journal/'completed.json').exists()
         need(self.wallet_call('set-bootstrap',connected).get('bootstrap_configured') is True,
              'The node peer configuration was not confirmed. Resume with the existing setup.')
@@ -444,16 +509,23 @@ def join(participant, post=service, prompt=hidden_words, pause=time.sleep):
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise Stop('A join is already running.') from None
         fresh=not session_file.exists()
+        if fresh and DELEGATED:
+            previous=('claimed.json','setup.json','registration.json','packet.json','answer.json','standing-ready.json',
+                      'active-session','invitation.json','completed.json')
+            need(not any(os.path.lexists(participant.journal/name) for name in previous)
+                 and not any(os.path.lexists(participant.miner/name) for name in ('registration-binding.json','invitation.json')),
+                 'Restore the original enrollment session from your private enrollment backup.')
         if fresh:durable(session_file,secrets.token_hex(32).encode('ascii'))
         session=current_session(participant).decode('ascii');need(digest_hex(session))
         payload={'session':session}
+        status_request=dict(payload,join_protocol=join_trust.CLAIM) if DELEGATED else payload
         if fresh:
-            state=post('claim',{'words':prompt(),**payload})
+            state=post('claim',{'words':prompt(),**status_request})
         else:
-            try:state=post('status',payload)
+            try:state=post('status',status_request)
             except Unavailable:
                 if (participant.journal/'claimed.json').exists():raise
-                state=post('claim',{'words':prompt(),**payload})
+                state=post('claim',{'words':prompt(),**status_request})
         participant.record('claimed.json',True)
         waited=0
         while True:
@@ -462,14 +534,17 @@ def join(participant, post=service, prompt=hidden_words, pause=time.sleep):
                 address=participant.wallet_ready(state['wallet_setup'])
                 state=post('register',{**participant.registration(address),**payload})
             elif phase=='challenge':
-                answer=participant.challenge(state['packet'])
+                if DELEGATED:
+                    answer=participant.challenge(state['packet'],state['standing'],state['original_packet'])
+                else:
+                    answer=participant.challenge(state['packet'])
                 state=post('answer',{'answer':answer,**payload})
             elif phase=='ready':
                 participant.finish(state);return
             elif phase in ('registering','approving'):
                 if waited==0:print('Waiting for your enrollment. You can interrupt and resume with join.')
                 need(waited<120,'Enrollment is still pending. Run join again later from this connection.')
-                pause(3);waited+=3;state=post('status',payload)
+                pause(3);waited+=3;state=post('status',status_request)
             else:
                 raise Stop('Enrollment is on hold. Keep the original session and contact the person who invited you.')
     finally:
@@ -670,6 +745,8 @@ def main():
     args=parser.parse_args()
     os.umask(0o077);resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     home=Path.home();runtime,installer=local_preflight(home)
+    if args.command not in ('enrollment-backup','enrollment-restore') or 'SYNTH_VERIFIED_BOOTSTRAP' in os.environ:
+        descriptor()
     if args.command=='check':
         print('Wallet and miner runtime verified.');return
     participant=Participant(home,runtime,installer)
@@ -693,7 +770,6 @@ def main():
         return
     if args.command=='credit':credit(participant);return
     need(not (participant.journal/'rebind-pending.json').exists(),'Finish the original source rebind before mining.')
-    descriptor()
     join(participant)
 
 

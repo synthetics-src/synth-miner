@@ -72,11 +72,32 @@ def install(base,manifest,digest,assets):
         verify(dest,manifest)
         return dest
     finally:os.close(fd)
+
+def selected_bootstrap(path, expected_sha256, manifest, dest):
+    """Join uses the exact public envelope verified for these two installed products."""
+    if path is None:
+        need(expected_sha256 is None and manifest['network']=='kallima')
+        return None
+    need(isinstance(expected_sha256,str) and re.fullmatch('[0-9a-f]{64}',expected_sha256))
+    with path.open('rb') as stream:
+        raw=stream.read(96*1024+1)
+    need(0<len(raw)<=96*1024 and raw.isascii() and hashlib.sha256(raw).hexdigest()==expected_sha256)
+    envelope=json.loads(raw)
+    need(set(envelope)=={'descriptor','attestation'})
+    descriptor=envelope['descriptor']
+    sources={role:'synthetics-src/synth-'+role+'@'+manifest['revisions'][role] for role in ('miner','wallet')}
+    need(descriptor['sources']==sources)
+    for role in ('miner','wallet'):
+        index_sha=sha(dest/role/'FILES.json')
+        need(descriptor[role+'_index_sha256']==index_sha==manifest['artifacts'][role]['files']['FILES.json'][0])
+    return raw.decode('ascii')
+
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser(allow_abbrev=False)
     p.add_argument('--manifest',required=True,type=Path);p.add_argument('--sha256',required=True)
     p.add_argument('--bootstrap-descriptor',type=Path);p.add_argument('--assets',type=Path);p.add_argument('--network',choices=['mainnet','kallima'],required=True)
+    p.add_argument('--bootstrap-sha256')
     p.add_argument('command',choices=['install','join','wallet','miner']);p.add_argument('arguments',nargs=argparse.REMAINDER)
     args=p.parse_args();raw=args.manifest.read_bytes()
     need(os.getuid()==os.geteuid()!=0 and hashlib.sha256(raw).hexdigest()==args.sha256)
@@ -86,10 +107,21 @@ def main():
     need(all(os.access('/usr/bin/'+n,os.X_OK) for n in ('openssl','ssh-keygen','age','python3')) and sys.version_info>=(3,11))
     root=Path.home()/'.local/share/synth-tools'/args.network
     if args.command=='install':
-        need(args.assets is not None);install(root,m,args.sha256,args.assets);print('Verified release installed.');return
-    dest=root/args.sha256;verify(dest,m)
-    if args.bootstrap_descriptor:os.environ['SYNTH_BOOTSTRAP_DESCRIPTOR']=str(args.bootstrap_descriptor.absolute())
-    else:os.environ.pop('SYNTH_BOOTSTRAP_DESCRIPTOR',None)
+        need(args.assets is not None)
+        dest=install(root,m,args.sha256,args.assets)
+    else:
+        dest=root/args.sha256;verify(dest,m)
+    selected=None
+    offline_enrollment=args.command=='join' and args.arguments[:1] in (['enrollment-backup'],['enrollment-restore'])
+    if (args.command=='install' or (args.command=='join' and not offline_enrollment)
+            or args.bootstrap_descriptor is not None or args.bootstrap_sha256 is not None):
+        selected=selected_bootstrap(args.bootstrap_descriptor,args.bootstrap_sha256,m,dest)
+    os.environ.pop('SYNTH_BOOTSTRAP_DESCRIPTOR',None)
+    os.environ.pop('SYNTH_VERIFIED_BOOTSTRAP',None)
+    if args.command=='install':
+        print('Verified release installed.');return
+    if selected is not None and args.command=='join':
+        os.environ['SYNTH_VERIFIED_BOOTSTRAP']=selected
     journal=Path.home()/'.local/share'/(args.network+'-join')
     if args.command=='miner' and args.arguments==['start']:need(not (journal/'rebind-pending.json').exists() and not (journal/'restore-pending').exists())
     script=dest/args.command/{'join':'join.py','wallet':'participant.py','miner':'client.py'}[args.command]

@@ -13,15 +13,15 @@ from pathlib import Path
 from install import chain,fsync_dir
 
 MAX_BYTES=96*1024*1024
-JOURNAL={'session','claimed.json','setup.json','account.json','backup-check.json','receiver.json','registration.json',
+JOURNAL={'standing-ready.json','verified-delegated-join.json','session','claimed.json','setup.json','account.json','backup-check.json','receiver.json','registration.json',
          'packet.json','answer.json','connected.json','invitation.json','completed.json','receipt-key','receipt-key.pub','rebind-session','rebind-statement.json','rebind-result.json','active-session','rebind-pending.json'}
 MINER={'worker','worker.pub','request.json','registration-binding.json','invitation.json','join-work-proof.json'}
 def need(ok):
     if not ok:raise ValueError('Enrollment recovery held. Keep the original records.')
 def allowed(role,n):
     if role=='journal':
-        return n in JOURNAL or re.fullmatch(r'rebind-[0-9a-f]{64}\.json',n) or re.fullmatch(r'(credit|receipt-accepted)-[0-9a-f]{64}\.json',n)
-    return n in MINER or re.fullmatch(r'progress-[0-9a-f]{64}/(unused|cursor|reservations\.sqlite(?:-journal|-wal|-shm)?|receipts/[0-9a-f]{64}|[0-9a-f]{64}\.pending)',n) or re.fullmatch(r'checked-proofs/[0-9a-f]{64}\.sig',n) or re.fullmatch(r'proof-receipts/[0-9a-f]{64}\.json',n)
+        return n in JOURNAL or re.fullmatch(r'(packet|standing|answer)-[0-9a-f]{64}\.json',n) or re.fullmatch(r'rebind-[0-9a-f]{64}\.json',n) or re.fullmatch(r'(credit|receipt-accepted)-[0-9a-f]{64}\.json',n)
+    return n in MINER or re.fullmatch(r'join-work-proof-[0-9a-f]{64}\.json',n) or re.fullmatch(r'progress-[0-9a-f]{64}/(unused|cursor|reservations\.sqlite(?:-journal|-wal|-shm)?|receipts/[0-9a-f]{64}|[0-9a-f]{64}\.pending)',n) or re.fullmatch(r'checked-proofs/[0-9a-f]{64}\.sig',n) or re.fullmatch(r'proof-receipts/[0-9a-f]{64}\.json',n)
 
 @contextmanager
 def locks(journal,miner):
@@ -138,3 +138,70 @@ def write(dst,data):
     with tempfile.NamedTemporaryFile(dir=dst.parent) as temp:
         temp.write(data);temp.flush();os.fsync(temp.fileno());os.link(temp.name,dst)
     fsync_dir(dst.parent)
+
+
+def stored(folder,name):
+    return json.loads(checked(folder/name,96*1024))
+
+def session_digest(journal):
+    import join_trust as trust
+    raw=checked(journal/'session',64)
+    need(len(raw)==64 and re.fullmatch(b'[a-f0-9]{64}',raw))
+    return trust.hash_bytes(b'session\x00'+raw)
+
+def bound_challenge(journal,packet,original,proof,now):
+    import join_trust as trust
+    record=packet['registration']
+    trust.verify_challenge(packet,session_digest(journal),proof,now)
+    need(set(original)=={'context','registration','box'} and original['registration']==record
+         and original['context']['membership']==packet['context']['membership']==trust.digest(record)
+         and trust.digest(original)==proof['body']['original'])
+    registration=stored(journal,'registration.json')
+    request=registration['request']
+    need(record['receipt_public']==registration['receipt_public'] and record['public']==request['public']
+         and record['receiver']==request['receiver']==stored(journal,'receiver.json')
+         and record['request_sha256']==trust.digest(request)
+         and all(record[k]==v for k,v in stored(journal,'setup.json')['scope'].items()))
+    if os.path.lexists(journal/'packet.json'):
+        need(checked(journal/'packet.json',96*1024)==trust.canonical(original))
+    return trust.digest(packet)
+
+def authorize_challenge(packet,now):
+    import join_trust as trust
+    journal=Path.home()/'.local/share'/(trust.NAME+'-join')
+    packet_id=trust.digest(packet)
+    original=stored(journal,'packet.json')
+    proof=stored(journal,'standing-'+packet_id+'.json')
+    need(bound_challenge(journal,packet,original,proof,now)==packet_id
+         and stored(journal,'packet-'+packet_id+'.json')==packet)
+    return min(packet['context']['expires'],proof['delegation']['scope']['expires'])
+
+def approved_access(journal,invitation,now):
+    import join_trust as trust
+    path=journal/'standing-ready.json'
+    if not os.path.lexists(path):return False
+    row=stored(journal,path.name)
+    ready={k:row[k] for k in ('invitation','connected_setup','fingerprint')}
+    auth=row['attestation']
+    record=stored(journal,'packet.json')['registration']
+    setup=stored(journal,'setup.json')['scope']
+    request=stored(journal,'registration.json')
+    need(set(row)==set(ready)|{'attestation'} and ready['invitation']==invitation==stored(journal,'invitation.json')
+         and ready['connected_setup']==stored(journal,'connected.json')
+         and ready['fingerprint']==trust.digest(invitation)
+         and invitation['registration_id']==trust.digest(record)
+         and invitation['request']==record['request_sha256']==trust.digest(request['request'])
+         and record['receiver']==stored(journal,'receiver.json') and record['public']==request['request']['public']
+         and record['receipt_public']==request['receipt_public'] and record['release']==invitation['release']
+         and (record['network'],record['genesis'],record['profile'])==(trust.NETWORK,trust.GENESIS,trust.PROFILE)
+         and ready['connected_setup']['scope']==setup and all(record[k]==v for k,v in setup.items()))
+    session=session_digest(journal)
+    if 'delegation' in auth:
+        marker={'sha256':trust.digest([session,ready,auth])}
+        need(stored(journal,'verified-delegated-join.json')==marker)
+        trust.verify_ready(ready,session,auth,trust.BOOTSTRAP,record['release'],now,retained=True)
+    else:
+        need(set(auth)=={'public','signature'} and trust.key_id(auth['public'])==trust.BOOTSTRAP)
+        message=dict(schema=trust.NAME+'-join-ready/1',session_hash=session,**ready)
+        trust.verify(auth['public'],'synth-'+trust.NAME+'-join-ready',message,auth['signature'])
+    return True
